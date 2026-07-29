@@ -1,0 +1,9 @@
+# Apple Silicon only — mlx runs Whisper on the Neural Engine / GPU.
+# Versions below are what the tool was developed and tested against.
+mlx-whisper==0.4.3
+sounddevice==0.5.5
+numpy==2.4.6
+
+# Note: pynput is deliberately NOT used. It requires the macOS Accessibility
+# permission, which is unreliable for background/login apps. The global hotkey
+# uses Carbon RegisterEventHotKey instead (no permission required).

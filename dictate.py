@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""
+dictate.py — global-hotkey voice dictation for macOS.
+
+Tap the hotkey (default: Control+Option+D) to toggle recording, or hold it to
+push-to-talk; speak, and the cleaned-up transcript is pasted into whatever text
+field has focus.
+
+Design goal: NO Accessibility / Input Monitoring permission. The global hotkey
+uses the Carbon RegisterEventHotKey API (permission-free), and pasting uses
+AppleScript via System Events (a one-time auto-prompting Automation consent).
+The only prompts you ever see are Microphone and "control System Events" — both
+appear automatically the first time; there is nothing to add by hand in
+System Settings.
+
+Transcription runs locally with Whisper (mlx-whisper, Apple Silicon). A cleanup
+pass removes fillers (um/uh), stutter repeats ("I I I think"), false starts
+("wha- what"), and spoken retractions ("...scratch that..."). Optional --polish
+pipes the text through the `claude` CLI for smarter self-correction handling.
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from ctypes import (CFUNCTYPE, POINTER, Structure, byref, c_int32, c_uint32,
+                    c_ulong, c_void_p)
+
+import numpy as np
+import sounddevice as sd
+
+SAMPLE_RATE = 16000
+TAP_THRESHOLD_S = 0.4     # press shorter than this = hands-free toggle
+MIN_AUDIO_S = 0.3         # ignore accidental taps
+MIN_AMPLITUDE = 1e-3      # ignore silence
+SENTENCE_GAP_S = 0.65     # a speech pause longer than this implies a new sentence
+
+SOUND_START = "/System/Library/Sounds/Pop.aiff"
+SOUND_STOP = "/System/Library/Sounds/Bottle.aiff"
+SOUND_ERROR = "/System/Library/Sounds/Basso.aiff"
+
+# --- Carbon hotkey combos: name -> (virtual keycode, modifier mask) ----------
+# Carbon modifier masks (from <Carbon/Carbon.h>):
+_CTRL, _OPT, _CMD, _SHIFT = 0x1000, 0x0800, 0x0100, 0x0200
+HOTKEYS = {
+    "ctrl_opt_d": (0x02, _CTRL | _OPT),       # ⌃⌥D  (default)
+    "ctrl_opt_space": (0x31, _CTRL | _OPT),   # ⌃⌥Space
+    "cmd_shift_d": (0x02, _CMD | _SHIFT),      # ⌘⇧D
+    "f6": (0x61, 0),                           # F6 (bare)
+    "f7": (0x62, 0),                           # F7 (bare)
+}
+
+POLISH_PROMPT = (
+    "You clean up dictated speech into polished written text. Remove filler "
+    "words, stutters, and false starts. Apply the speaker's self-corrections "
+    "and retractions: when they take words back ('send it Tuesday, no wait, "
+    "Wednesday' -> 'send it Wednesday'; 'meet at noon, oh nevermind, at one' "
+    "-> 'meet at one'; 'buy milk, scratch that, buy eggs' -> 'buy eggs'), keep "
+    "only what they landed on and drop the retracted words and the corrective "
+    "phrase itself. If they abandon a thought entirely ('...oh nevermind') "
+    "with no replacement, drop that whole aborted part. "
+    "Fix punctuation and capitalization, and split run-on speech into properly "
+    "structured sentences with correct sentence boundaries. Do NOT summarize, "
+    "rephrase, or add anything; keep the speaker's own words and tone. Output "
+    "ONLY the cleaned text with no commentary.\n\nDictated text:\n"
+)
+
+
+def play(sound_path):
+    subprocess.Popen(["afplay", sound_path],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ------------------------------------------------------ sentence assembly ---
+#
+# Whisper sometimes drops the period between two sentences, so a long dictation
+# collapses into one run-on. The most reliable offline signal for a sentence
+# boundary is a *pause*: Whisper timestamps each speech segment, and a gap
+# between segments almost always means the speaker finished a thought. We insert
+# a break at those gaps, then _structure_sentences() fixes capitalization and
+# terminal punctuation.
+
+_ABBREV = {"mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+           "e.g", "i.e", "a.m", "p.m", "u.s", "u.k"}
+
+
+def assemble_transcript(result, gap_s=SENTENCE_GAP_S):
+    """Rebuild text from Whisper segments, inserting a sentence break wherever
+    the speaker paused. Falls back to the flat text if there are no segments."""
+    segs = result.get("segments") or []
+    flat = (result.get("text") or "").strip()
+    if not segs:
+        return flat
+    parts, prev_end = [], None
+    for s in segs:
+        chunk = (s.get("text") or "").strip()
+        if not chunk:
+            continue
+        start = s.get("start")
+        if (parts and prev_end is not None and start is not None
+                and start - prev_end >= gap_s
+                and parts[-1][-1] not in ".!?,;:"
+                and parts[-1].split()[-1].lower().strip(".") not in _ABBREV):
+            parts[-1] += "."               # the pause ended the previous thought
+        parts.append(chunk)
+        prev_end = s.get("end")
+    return " ".join(parts) if parts else flat
+
+
+def _looks_like_abbrev(tok):
+    """True if `tok` (the word before a period) is an abbreviation or acronym
+    like 'Dr', 'e.g', 'U.S', 'U.S.A' — i.e. its period is not a sentence end."""
+    base = tok.lower().strip(".,;:!?\"')(")
+    if base in _ABBREV:
+        return True
+    return bool(re.fullmatch(r"(?:[a-z]\.)*[a-z]", base))   # a / u.s / u.s.a
+
+
+def _cap_after_punct(m):
+    """Capitalize the letter after . ! ? — unless the period belongs to an
+    abbreviation/acronym (e.g. 'the U.S. economy' keeps 'economy' lowercase)."""
+    words = m.string[:m.start()].split()
+    if words and _looks_like_abbrev(words[-1]):
+        return m.group(0)
+    return m.group(1) + m.group(2) + m.group(3).upper()
+
+
+def _structure_sentences(t):
+    """Capitalize sentence starts, fix bare 'i', ensure terminal punctuation."""
+    if not t:
+        return t
+    # Capitalize the first letter of the utterance...
+    t = re.sub(r"^(\W*)([a-z])", lambda m: m.group(1) + m.group(2).upper(), t)
+    # ...and the first letter after each real sentence end (not after U.S. etc).
+    t = re.sub(r"([.!?])(\s+)([a-z])", _cap_after_punct, t)
+    t = re.sub(r"\bi\b", "I", t)           # standalone i / i'm / i'll -> I
+    # End on terminal punctuation when it reads like a sentence.
+    if len(t.split()) >= 2 and t[-1] not in ".!?":
+        t = t.rstrip(" ,;:") + "."
+    return t
+
+
+# ---------------------------------------------------------------- cleanup ---
+
+FILLER_RE = re.compile(r",?\s*\b(?:u+m+|u+h+m*|erm+|mhm+)\b[,.]?\s*",
+                       re.IGNORECASE)
+FRAGMENT_RE = re.compile(r"\b\w{1,10}-\s+(?=\w)")          # "wha- what"
+BIGRAM_RE = re.compile(r"\b(\w+(?:'\w+)?[ ,]+\w+(?:'\w+)?)(?:[ ,]+\1\b)+",
+                       re.IGNORECASE)
+UNIGRAM_RE = re.compile(r"\b(\w+(?:'\w+)?)(?:[ ,]+\1\b)+", re.IGNORECASE)
+
+# --- self-correction / retraction handling ---------------------------------
+#
+# Whisper transcribes retractions literally ("...at three, scratch that, at
+# four"). We detect corrective phrases and drop the part the speaker took back.
+# To avoid eating normal speech ("don't forget it", "there's no wait time"),
+# a marker only counts when it starts a clause — i.e. it sits at the start of
+# the utterance or right after sentence/clause punctuation (with an optional
+# "oh"/"ok"/"um" lead-in). Ambiguous token-level swaps ("Tuesday, no wait,
+# Wednesday" -> "Wednesday") are left for the --polish LLM pass to resolve.
+
+# Lead-in: start of string, or just after . ! ? , — plus optional "oh/ok/um".
+_LEAD = r"(?:(?<=[.!?,])|^)\s*(?:(?:oh|ok|okay|um|uh|well)[, ]+)?"
+
+# "Redo the thought" markers: keep whatever the speaker said AFTER them.
+_CUT = (r"scratch (?:that|all(?: of)? that|everything)"
+        r"|(?:let'?s |let me )?start (?:over|again)"
+        r"|let me rephrase(?: that)?"
+        r"|no,? wait|wait,? no")
+
+# "Abandon the thought" markers: the speaker bailed out entirely.
+_CANCEL = (r"never ?mind(?: that)?|forget it|forget that"
+           r"|forget (?:i said that|what i said)")
+
+CUT_RE = re.compile(_LEAD + r"(?:" + _CUT + r")\b", re.IGNORECASE)
+CANCEL_RE = re.compile(_LEAD + r"(?:" + _CANCEL + r")\b", re.IGNORECASE)
+# A marker that trails the utterance with nothing meaningful after it.
+TRAIL_RE = re.compile(
+    _LEAD + r"(?:" + _CUT + r"|" + _CANCEL + r")\b[\s.,!?]*$", re.IGNORECASE)
+
+
+def _prev_boundary(pre):
+    """Index just after the previous sentence end in `pre` (0 if none)."""
+    b = max(pre.rfind("."), pre.rfind("!"), pre.rfind("?"))
+    return b + 1 if b >= 0 else 0
+
+
+def apply_retractions(text):
+    """Drop portions the speaker verbally took back."""
+    t = text
+    # 1) Trailing marker with nothing after it -> drop the aborted sentence.
+    while (m := TRAIL_RE.search(t)):
+        t = t[:_prev_boundary(t[:m.start()])].rstrip()
+    # 2) "Redo" markers mid-utterance -> keep only what follows the last one.
+    cuts = [m for m in CUT_RE.finditer(t) if re.search(r"\w", t[m.end():])]
+    if cuts:
+        t = t[cuts[-1].end():]
+    # 3) "Abandon" markers mid-utterance -> drop the aborted clause, keep rest.
+    while (m := CANCEL_RE.search(t)) and re.search(r"\w", t[m.end():]):
+        t = t[:_prev_boundary(t[:m.start()])] + " " + t[m.end():]
+    return t.strip()
+
+
+def tidy(text):
+    """Regex pass: retractions, fillers, stutter repeats, false-start frags."""
+    t = apply_retractions(text.strip())
+    t = FILLER_RE.sub(" ", t)
+    t = FRAGMENT_RE.sub("", t)
+    t = BIGRAM_RE.sub(r"\1", t)
+    t = UNIGRAM_RE.sub(r"\1", t)
+    t = re.sub(r",\s*,", ",", t)             # ", ," left by removed fillers
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)   # space before punctuation
+    t = re.sub(r"([,.]){2,}", r"\1", t)      # doubled punctuation
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    t = re.sub(r"^[,.;:\s]+", "", t)
+    t = _structure_sentences(t)
+    return t
+
+
+def polish(text):
+    """LLM pass via the `claude` CLI. Falls back to the input on any failure."""
+    try:
+        result = subprocess.run(
+            ["claude", "-p", "--model", "haiku", POLISH_PROMPT + text],
+            capture_output=True, text=True, timeout=60,
+        )
+        cleaned = result.stdout.strip()
+        if result.returncode == 0 and cleaned:
+            return cleaned
+    except Exception:
+        pass
+    return text
+
+
+# ----------------------------------------------------------------- typing ---
+
+clipboard_lock = threading.Lock()
+
+_PASTE_OSA = ('tell application "System Events" to keystroke "v" '
+              'using command down')
+
+
+def insert_text(text, restore_clipboard=True):
+    """Paste text into the focused app via clipboard + AppleScript Cmd+V.
+
+    Uses System Events, which is pre-trusted for Accessibility; our app only
+    needs the auto-prompting Automation consent to drive it. No Accessibility
+    grant on this app is required.
+    """
+    with clipboard_lock:
+        old = subprocess.run(["pbpaste"], capture_output=True).stdout
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"))
+        time.sleep(0.1)
+        result = subprocess.run(["osascript", "-e", _PASTE_OSA],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"! paste failed ({result.stderr.strip()}); text is on the "
+                  f"clipboard — press Cmd+V. If macOS asked to 'control System "
+                  f"Events', click Allow.")
+            return  # leave our text on the clipboard so Cmd+V works
+        if restore_clipboard:
+            time.sleep(0.6)  # let the app read the clipboard first
+            subprocess.run(["pbcopy"], input=old)
+
+
+# ------------------------------------------------------- carbon hotkey ------
+
+_Carbon = ctypes.CDLL(ctypes.util.find_library("Carbon"))
+
+
+class _EventTypeSpec(Structure):
+    _fields_ = [("eventClass", c_uint32), ("eventKind", c_uint32)]
+
+
+class _EventHotKeyID(Structure):
+    _fields_ = [("signature", c_uint32), ("id", c_uint32)]
+
+
+def _fourcc(s):
+    return (ord(s[0]) << 24) | (ord(s[1]) << 16) | (ord(s[2]) << 8) | ord(s[3])
+
+
+_KEYBOARD = _fourcc("keyb")
+_HK_PRESSED, _HK_RELEASED = 5, 6
+_HANDLER_T = CFUNCTYPE(c_int32, c_void_p, c_void_p, c_void_p)
+
+_Carbon.GetApplicationEventTarget.restype = c_void_p
+_Carbon.GetEventKind.restype = c_uint32
+_Carbon.GetEventKind.argtypes = [c_void_p]
+_Carbon.InstallEventHandler.restype = c_int32
+_Carbon.InstallEventHandler.argtypes = [c_void_p, _HANDLER_T, c_ulong,
+                                        POINTER(_EventTypeSpec), c_void_p,
+                                        c_void_p]
+_Carbon.RegisterEventHotKey.restype = c_int32
+_Carbon.RegisterEventHotKey.argtypes = [c_uint32, c_uint32, _EventHotKeyID,
+                                        c_void_p, c_uint32, POINTER(c_void_p)]
+_Carbon.RunApplicationEventLoop.restype = None
+_Carbon.RunApplicationEventLoop.argtypes = []
+
+# CoreFoundation: a repeating no-op timer keeps the run loop alive so
+# RunApplicationEventLoop blocks forever instead of returning immediately when
+# nothing else has a run-loop source registered.
+_CF = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+_CF_TIMER_CB = CFUNCTYPE(None, c_void_p, c_void_p)
+_CF.CFRunLoopGetMain.restype = c_void_p
+_CF.CFAbsoluteTimeGetCurrent.restype = ctypes.c_double
+_CF.CFRunLoopTimerCreate.restype = c_void_p
+_CF.CFRunLoopTimerCreate.argtypes = [c_void_p, ctypes.c_double, ctypes.c_double,
+                                     c_uint32, ctypes.c_long, _CF_TIMER_CB,
+                                     c_void_p]
+_CF.CFRunLoopAddTimer.argtypes = [c_void_p, c_void_p, c_void_p]
+_kCFRunLoopCommonModes = c_void_p.in_dll(_CF, "kCFRunLoopCommonModes")
+
+
+def install_keepalive_timer():
+    """Add a 1 s repeating no-op timer to the main run loop; return the C
+    callback (which the caller MUST keep referenced)."""
+    cb = _CF_TIMER_CB(lambda _t, _i: None)
+    fire = _CF.CFAbsoluteTimeGetCurrent() + 1.0
+    timer = _CF.CFRunLoopTimerCreate(None, fire, 1.0, 0, 0, cb, None)
+    _CF.CFRunLoopAddTimer(_CF.CFRunLoopGetMain(), timer, _kCFRunLoopCommonModes)
+    return cb
+
+
+def install_hotkey(keycode, modifiers, on_press, on_release):
+    """Register a global hotkey (no Accessibility permission needed).
+
+    Returns the C callback (which the caller MUST keep referenced for the
+    lifetime of the process, or it gets garbage-collected and crashes).
+    """
+    def _dispatch(_call_ref, event, _user_data):
+        try:
+            kind = _Carbon.GetEventKind(event)
+            if kind == _HK_PRESSED:
+                on_press()
+            elif kind == _HK_RELEASED:
+                on_release()
+        except Exception as e:                       # never crash the loop
+            print(f"! hotkey handler error: {e}")
+        return 0
+
+    handler = _HANDLER_T(_dispatch)
+    target = _Carbon.GetApplicationEventTarget()
+    types = (_EventTypeSpec * 2)(
+        _EventTypeSpec(_KEYBOARD, _HK_PRESSED),
+        _EventTypeSpec(_KEYBOARD, _HK_RELEASED),
+    )
+    if _Carbon.InstallEventHandler(target, handler, 2, types, None, None) != 0:
+        raise RuntimeError("InstallEventHandler failed")
+    ref = c_void_p()
+    hkid = _EventHotKeyID(_fourcc("dct8"), 1)
+    status = _Carbon.RegisterEventHotKey(keycode, modifiers, hkid, target, 0,
+                                         byref(ref))
+    if status != 0:
+        raise RuntimeError(f"RegisterEventHotKey failed (status {status}); the "
+                           f"combo may already be taken — try a different --key")
+    return handler
+
+
+# ------------------------------------------------------------------ app ----
+
+
+class Dictation:
+    def __init__(self, args):
+        self.args = args
+        self.keycode, self.modifiers = HOTKEYS[args.key]
+        self.recording = False
+        self.handsfree = False
+        self.key_down = False
+        self.press_time = 0.0
+        self.ignore_release = False
+        self.frames = []
+        self.frames_lock = threading.Lock()
+        self.jobs = queue.Queue()
+
+        print(f"Loading model {args.model} (first run downloads it)...",
+              flush=True)
+        import mlx_whisper
+        self.mlx_whisper = mlx_whisper
+        # Warm-up so the first real transcription is fast.
+        self.transcribe(np.zeros(SAMPLE_RATE // 2, dtype=np.float32))
+        print("Model ready.", flush=True)
+
+        threading.Thread(target=self.worker, daemon=True).start()
+
+        # The mic stream is opened per-recording (see start_recording): it
+        # surfaces the Microphone prompt at tap time and recovers cleanly from
+        # transient CoreAudio errors.
+        self.stream = None
+        try:
+            dev = sd.query_devices(kind="input")
+            print(f"Input device: {dev['name']}", flush=True)
+        except Exception as e:
+            print(f"! no input device found: {e}", flush=True)
+
+    def transcribe(self, audio):
+        return self.mlx_whisper.transcribe(
+            audio,
+            path_or_hf_repo=self.args.model,
+            language=None if self.args.language == "auto" else self.args.language,
+            condition_on_previous_text=False,
+            verbose=None,
+        )
+
+    def audio_callback(self, indata, _frames, _time, _status):
+        if self.recording:
+            with self.frames_lock:
+                self.frames.append(indata.copy())
+
+    # -- recording state --
+
+    def start_recording(self):
+        with self.frames_lock:
+            self.frames = []
+        try:
+            self.stream = sd.InputStream(
+                samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                callback=self.audio_callback,
+            )
+            self.stream.start()
+        except Exception as e:
+            self.stream = None
+            play(SOUND_ERROR)
+            print(f"! mic open failed ({e}); if macOS didn't just ask, enable "
+                  f"Dictate under System Settings > Privacy & Security > "
+                  f"Microphone", flush=True)
+            return
+        self.recording = True
+        play(SOUND_START)
+        print("● recording...", flush=True)
+
+    def _close_stream(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+
+    def stop_recording(self, cancel=False):
+        self.recording = False
+        self.handsfree = False
+        self._close_stream()
+        with self.frames_lock:
+            frames, self.frames = self.frames, []
+        if cancel:
+            play(SOUND_ERROR)
+            print("✗ cancelled", flush=True)
+            return
+        play(SOUND_STOP)
+        if not frames:
+            return
+        audio = np.concatenate(frames)[:, 0]
+        secs, peak = len(audio) / SAMPLE_RATE, float(np.abs(audio).max())
+        if len(audio) < MIN_AUDIO_S * SAMPLE_RATE or peak < MIN_AMPLITUDE:
+            print(f"· skipped: {secs:.1f}s, peak amplitude {peak:.5f} "
+                  f"(peak ~0 means Dictate has no Microphone access — enable it "
+                  f"in System Settings > Privacy & Security > Microphone)",
+                  flush=True)
+            return
+        self.jobs.put(audio)
+
+    def worker(self):
+        while True:
+            audio = self.jobs.get()
+            t0 = time.time()
+            try:
+                result = self.transcribe(audio)
+            except Exception as e:
+                play(SOUND_ERROR)
+                print(f"! transcription failed: {e}", flush=True)
+                continue
+            text = tidy(assemble_transcript(result))
+            if self.args.polish and text:
+                text = polish(text)
+            if not text:
+                print("· nothing recognized", flush=True)
+                continue
+            secs = len(audio) / SAMPLE_RATE
+            print(f"→ ({secs:.1f}s audio, {time.time() - t0:.1f}s) {text}",
+                  flush=True)
+            insert_text(text, restore_clipboard=not self.args.no_restore)
+
+    # -- hotkey handling (called on the Carbon event-loop thread) --
+
+    def on_hotkey_press(self):
+        if self.key_down:                 # ignore auto-repeat
+            return
+        self.key_down = True
+        if self.recording and self.handsfree:
+            self.stop_recording()          # tap again to stop hands-free
+            self.ignore_release = True
+        elif not self.recording:
+            self.press_time = time.time()
+            self.start_recording()
+
+    def on_hotkey_release(self):
+        self.key_down = False
+        if self.ignore_release:
+            self.ignore_release = False
+            return
+        if not self.recording:
+            return
+        if time.time() - self.press_time < TAP_THRESHOLD_S:
+            self.handsfree = True          # quick tap -> keep recording
+            print("  (hands-free — tap again to stop)", flush=True)
+        else:
+            self.stop_recording()          # hold-to-talk release
+
+    def run(self):
+        # Keep a reference to the callback so it is not garbage-collected.
+        self._hk = install_hotkey(self.keycode, self.modifiers,
+                                  self.on_hotkey_press, self.on_hotkey_release)
+        self._ka = install_keepalive_timer()   # keep the run loop from exiting
+        print(f"Ready. Tap [{self.args.key}] to toggle, hold to push-to-talk.",
+              flush=True)
+        _Carbon.RunApplicationEventLoop()   # blocks forever on the main thread
+        print("! event loop exited unexpectedly", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Global-hotkey dictation for macOS")
+    p.add_argument("--key", choices=sorted(HOTKEYS), default="ctrl_opt_d",
+                   help="hotkey combo (default: ctrl_opt_d = Control+Option+D)")
+    p.add_argument("--model", default="mlx-community/whisper-large-v3-turbo",
+                   help="Whisper model repo (try mlx-community/whisper-small-mlx "
+                        "for a smaller/faster download)")
+    p.add_argument("--language", default="en",
+                   help='language code, or "auto" to detect (default: en)')
+    p.add_argument("--polish", action="store_true",
+                   help="extra cleanup pass through the `claude` CLI "
+                        "(handles token-level self-corrections; adds latency)")
+    p.add_argument("--no-restore", action="store_true",
+                   help="leave dictated text on the clipboard instead of "
+                        "restoring the previous clipboard")
+    p.add_argument("--check", action="store_true",
+                   help="register the hotkey and exit (setup smoke test)")
+    p.add_argument("--transcribe-file", metavar="WAV",
+                   help="transcribe a 16 kHz mono WAV file and exit (testing)")
+    args = p.parse_args()
+
+    if args.polish and not shutil.which("claude"):
+        sys.exit("--polish needs the `claude` CLI on PATH")
+
+    if args.check:
+        install_hotkey(*HOTKEYS[args.key], lambda: None, lambda: None)
+        print(f"OK: hotkey '{args.key}' registered without Accessibility.")
+        return
+
+    if args.transcribe_file:
+        import wave
+        with wave.open(args.transcribe_file, "rb") as w:
+            assert w.getframerate() == SAMPLE_RATE and w.getnchannels() == 1, \
+                "need 16 kHz mono WAV"
+            pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+        audio = pcm.astype(np.float32) / 32768.0
+        import mlx_whisper
+        result = mlx_whisper.transcribe(
+            audio, path_or_hf_repo=args.model,
+            language=None if args.language == "auto" else args.language,
+            condition_on_previous_text=False, verbose=None)
+        raw = assemble_transcript(result)
+        text = tidy(raw)
+        if args.polish:
+            text = polish(text)
+        print(f"raw:   {raw}\nclean: {text}")
+        return
+
+    Dictation(args).run()
+
+
+if __name__ == "__main__":
+    main()

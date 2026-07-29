@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Dictate</string>
+  <key>CFBundleDisplayName</key><string>Dictate</string>
+  <key>CFBundleIdentifier</key><string>com.user.dictate</string>
+  <key>CFBundleExecutable</key><string>Dictate</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+
+  <!-- Background agent: no Dock icon, no window. -->
+  <key>LSUIElement</key><true/>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+
+  <!-- REQUIRED. Without these strings macOS rejects the permission request
+       outright: the app never appears in System Settings and the microphone
+       silently returns zeroed audio. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Dictate transcribes your speech into text.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Dictate pastes the transcribed text into the app you are typing in.</string>
+</dict>
+</plist>

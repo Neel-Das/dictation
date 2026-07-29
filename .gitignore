@@ -1,0 +1,17 @@
+# Python virtualenv (recreated by install.sh — ~2 GB, never commit)
+.venv/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build artifacts from install.sh
+build/
+*.o
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
