@@ -22,6 +22,7 @@ pipes the text through the `claude` CLI for smarter self-correction handling.
 import argparse
 import ctypes
 import ctypes.util
+import os
 import queue
 import re
 import shutil
@@ -40,6 +41,17 @@ TAP_THRESHOLD_S = 0.4     # press shorter than this = hands-free toggle
 MIN_AUDIO_S = 0.3         # ignore accidental taps
 MIN_AMPLITUDE = 1e-3      # ignore silence
 SENTENCE_GAP_S = 0.65     # a speech pause longer than this implies a new sentence
+
+# The waveform overlay binary, built by install.sh. Runs as a separate process
+# (see app/overlay.swift for why); absence is non-fatal — dictation still works.
+#
+# It lives NEXT TO this script rather than inside Dictate.app on purpose: adding
+# a file to the bundle breaks its code signature, which would revoke the
+# Microphone/Automation grants. The overlay only draws a window and needs no
+# permissions of its own.
+OVERLAY_CANDIDATES = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "DictateOverlay"),
+]
 
 SOUND_START = "/System/Library/Sounds/Pop.aiff"
 SOUND_STOP = "/System/Library/Sounds/Bottle.aiff"
@@ -378,6 +390,13 @@ class Dictation:
         self.frames = []
         self.frames_lock = threading.Lock()
         self.jobs = queue.Queue()
+        self.overlay = None
+        self.level = 0.0
+        self.overlay_bin = next(
+            (p for p in OVERLAY_CANDIDATES if os.path.isfile(p)), None)
+        if self.overlay_bin is None and not args.no_overlay:
+            print("· waveform overlay not built (run ./install.sh); "
+                  "dictation works without it", flush=True)
 
         print(f"Loading model {args.model} (first run downloads it)...",
               flush=True)
@@ -412,6 +431,50 @@ class Dictation:
         if self.recording:
             with self.frames_lock:
                 self.frames.append(indata.copy())
+            # Cheap RMS for the overlay. No I/O on the audio thread — the
+            # feeder thread picks this up and writes it to the overlay.
+            rms = float(np.sqrt(np.mean(np.square(indata))))
+            self.level = min(1.0, (rms ** 0.5) * 2.2)   # perceptual-ish curve
+
+    # -- waveform overlay --
+
+    def _start_overlay(self):
+        if self.args.no_overlay or self.overlay_bin is None:
+            return
+        try:
+            self.overlay = subprocess.Popen(
+                [self.overlay_bin], stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            self.overlay = None
+            print(f"· overlay failed to start: {e}", flush=True)
+            return
+        threading.Thread(target=self._feed_overlay, daemon=True).start()
+
+    def _feed_overlay(self):
+        """Stream the mic level to the overlay at ~60 fps until recording ends."""
+        proc = self.overlay
+        try:
+            while proc is not None and proc.poll() is None and self.recording:
+                proc.stdin.write(f"{self.level:.3f}\n".encode())
+                proc.stdin.flush()
+                time.sleep(1 / 60)
+        except (BrokenPipeError, ValueError, OSError):
+            pass          # overlay went away; harmless
+
+    def _stop_overlay(self):
+        proc, self.overlay = self.overlay, None
+        if proc is None:
+            return
+        try:
+            proc.stdin.close()        # EOF makes the overlay exit on its own
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=1)
+        except Exception:
+            proc.kill()
 
     # -- recording state --
 
@@ -432,6 +495,8 @@ class Dictation:
                   f"Microphone", flush=True)
             return
         self.recording = True
+        self.level = 0.0
+        self._start_overlay()
         play(SOUND_START)
         print("● recording...", flush=True)
 
@@ -447,6 +512,7 @@ class Dictation:
     def stop_recording(self, cancel=False):
         self.recording = False
         self.handsfree = False
+        self._stop_overlay()
         self._close_stream()
         with self.frames_lock:
             frames, self.frames = self.frames, []
@@ -537,6 +603,8 @@ def main():
     p.add_argument("--polish", action="store_true",
                    help="extra cleanup pass through the `claude` CLI "
                         "(handles token-level self-corrections; adds latency)")
+    p.add_argument("--no-overlay", action="store_true",
+                   help="don't show the waveform overlay while recording")
     p.add_argument("--no-restore", action="store_true",
                    help="leave dictated text on the clipboard instead of "
                         "restoring the previous clipboard")

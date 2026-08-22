@@ -9,6 +9,7 @@ __pycache__/
 # Build artifacts from install.sh
 build/
 *.o
+DictateOverlay
 
 # macOS
 .DS_Store

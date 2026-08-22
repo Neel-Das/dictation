@@ -66,6 +66,19 @@ clang -O2 \
 codesign --force --deep -s - "$APP" >/dev/null 2>&1
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
 
+# --- waveform overlay ------------------------------------------------------
+#
+# Built OUTSIDE the app bundle on purpose: adding a file inside Dictate.app
+# breaks its code signature and revokes the Microphone/Automation grants.
+# The overlay only draws a window, so it needs no permissions itself.
+
+if command -v swiftc >/dev/null; then
+    say "Building waveform overlay"
+    swiftc -O -o "$REPO/DictateOverlay" "$REPO/app/overlay.swift"
+else
+    say "swiftc not found — skipping overlay (dictation still works)"
+fi
+
 # --- login agent -----------------------------------------------------------
 
 pkill -f "dictate.py" 2>/dev/null || true
