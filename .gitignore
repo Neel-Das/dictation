@@ -16,3 +16,6 @@ DictateOverlay
 
 # Logs
 *.log
+
+# Serena MCP tool config (local, not part of the project)
+.serena/
