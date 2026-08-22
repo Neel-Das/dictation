@@ -19,7 +19,7 @@ let BAR_W: CGFloat = 3
 let BAR_GAP: CGFloat = 2.5
 let PILL_W: CGFloat = 172
 let PILL_H: CGFloat = 34
-let TOP_MARGIN: CGFloat = 8
+let TOP_MARGIN: CGFloat = 14   // gap below the menu bar; raise to sit lower
 
 final class WaveView: NSView {
     private var levels = [CGFloat](repeating: 0, count: BAR_COUNT)   // displayed
@@ -83,7 +83,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let screen = NSScreen.main ?? NSScreen.screens[0]
-        let f = screen.frame
+        // visibleFrame excludes the menu bar (and the notch area on MacBooks),
+        // so the pill sits below it rather than crowding the top edge.
+        let f = screen.visibleFrame
         let rect = NSRect(x: f.midX - PILL_W / 2,
                           y: f.maxY - PILL_H - TOP_MARGIN,
                           width: PILL_W, height: PILL_H)
