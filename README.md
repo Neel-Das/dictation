@@ -107,6 +107,39 @@ To change the default hotkey for the background app, edit the `exec` line in
 binary — instead pass the flag by editing `dictate.py`'s `--key` default, or
 ask Claude to rebuild the launcher with a different combo.
 
+## Speed
+
+Measured on this machine (M-series, 40s of speech, `temperature=0`):
+
+| model | 40s clip | realtime factor | WER* |
+|---|---|---|---|
+| `whisper-base-mlx` | 1.3s | 32x | 5.6% |
+| **`whisper-small-mlx`** (default) | **3.7s** | **11x** | 7.3% |
+| `distil-whisper-large-v3` | 7.9s | 5x | — |
+| `whisper-large-v3-turbo` | 7.1s | 6x | 7.3% |
+
+\* on clean synthetic speech — it does **not** predict accented or noisy audio,
+where the larger models are meaningfully better. Switch with `--model`.
+
+Four things keep the wait short:
+
+1. **Streaming chunks** — completed stretches of speech are transcribed while
+   you're still talking, cut only during a silence so no word is split. A 90s
+   dictation waits ~0.6s after you stop instead of ~8s.
+2. **Separate process** — the decode can't block the hotkey (it used to hold the
+   GIL and freeze the app).
+3. **`temperature=0`** — a single greedy pass. Whisper's default fallback ladder
+   re-decodes a segment up to 6x when it trips its heuristics; repetitive speech
+   made one 54s clip take 28.8s instead of ~8s.
+4. **Silence trimming** — Whisper pads every input to a 30s window, so dead air
+   costs full compute. Internal pauses are shortened but kept above
+   `SENTENCE_GAP_S` so sentence splitting still works.
+
+Not implemented, but the next step if this ever isn't fast enough:
+[WhisperKit](https://github.com/argmaxinc/argmax-oss-swift) runs Whisper through
+CoreML on the Neural Engine and reports a further 1.3–1.8x over Metal, with
+sub-100ms streaming. It would mean rewriting the transcriber in Swift.
+
 ## How cleanup works
 
 Whisper drops most disfluencies itself. On top of that, `tidy()` runs:
@@ -133,13 +166,12 @@ Known trade-offs:
 
 ## Troubleshooting
 
-**It seems frozen after a long recording.** It isn't — it's transcribing, which
-takes roughly half the audio's duration (a 60s dictation ≈ 30s to transcribe).
-`tail -f /tmp/dictate.log` shows `· transcribing 53.7s of audio...` while it
-works. **Don't force-quit** — you'd kill the app and lose the hotkey. Whisper
-runs in a separate process precisely so the hotkey stays responsive while it
-decodes; you can start another recording immediately. Recordings auto-stop at
-`MAX_RECORD_S` (5 min) so audio can't grow unbounded.
+**It seems frozen after a long recording.** It isn't. Whisper runs in a separate
+process so the hotkey stays live while it decodes, and audio is streamed off in
+chunks while you talk, so the wait after you stop is ~1s regardless of length.
+`tail -f /tmp/dictate.log` shows the work in progress. **Don't force-quit** —
+you'd kill the app and lose the hotkey; restart with the command above instead.
+Recordings auto-stop at `MAX_RECORD_S` (5 min).
 
 **Nothing happens when I press the hotkey.** Check it's actually running:
 `pgrep -f dictate.py`. If there's no PID it exited; if there is one, the log may

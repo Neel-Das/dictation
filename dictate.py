@@ -45,6 +45,14 @@ MIN_AMPLITUDE = 1e-3      # ignore silence
 SENTENCE_GAP_S = 0.65     # a speech pause longer than this implies a new sentence
 MAX_RECORD_S = 300        # auto-stop runaway recordings (5 min) and transcribe
 
+# Streaming: while you are still speaking, completed stretches of audio are sent
+# off to be transcribed, so when you stop only the tail is left to decode. This
+# is what keeps the wait roughly constant instead of growing with how long you
+# talked. Chunks are cut only during a silence, so no word is ever split.
+CHUNK_MIN_S = 12.0        # don't cut a chunk shorter than this
+CHUNK_QUIET_S = 0.45      # trailing silence needed before cutting
+CHUNK_GATE = 4e-3         # RMS below this counts as silence
+
 # The waveform overlay binary, built by install.sh. Runs as a separate process
 # (see app/overlay.swift for why); absence is non-fatal — dictation still works.
 #
@@ -378,6 +386,51 @@ def install_hotkey(keycode, modifiers, on_press, on_release):
     return handler
 
 
+# ------------------------------------------------------- silence trimming ---
+#
+# Whisper zero-pads every input to a 30 s window, so dead air costs the same
+# compute as speech: trimming it is a direct latency win, and dictation is full
+# of pauses. Internal gaps are shortened but deliberately NOT removed — they are
+# collapsed to just above SENTENCE_GAP_S so pause-based sentence splitting still
+# sees them.
+
+VAD_FRAME = 480               # 30 ms at 16 kHz
+VAD_KEEP_S = 0.7              # internal silence is collapsed to this
+VAD_EDGE_S = 0.15             # padding kept around speech so words aren't clipped
+
+
+def trim_silence(audio, sr=SAMPLE_RATE):
+    """Energy-gate the audio: drop edge silence, shorten long internal gaps."""
+    n = len(audio) // VAD_FRAME
+    if n < 4:
+        return audio
+    frames = audio[:n * VAD_FRAME].reshape(n, VAD_FRAME)
+    rms = np.sqrt(np.mean(np.square(frames), axis=1))
+    peak = float(rms.max())
+    if peak <= 0:
+        return audio
+    # Relative gate, floored so near-silent recordings aren't all "speech".
+    speech = rms > max(peak * 0.08, 2e-3)
+    if not speech.any():
+        return audio
+
+    pad = max(1, int(VAD_EDGE_S * sr / VAD_FRAME))
+    keep_gap = max(1, int(VAD_KEEP_S * sr / VAD_FRAME))
+    idx = np.flatnonzero(speech)
+    keep = np.zeros(n, dtype=bool)
+    keep[max(0, idx[0] - pad):min(n, idx[-1] + pad + 1)] = True   # trim edges
+
+    # Shorten any internal run of silence longer than keep_gap.
+    for a, b in zip(idx[:-1], idx[1:]):
+        gap = b - a - 1
+        if gap > keep_gap:
+            keep[a + 1 + keep_gap // 2: b - keep_gap // 2] = False
+
+    if keep.all():
+        return audio
+    return frames[keep].reshape(-1)
+
+
 # ----------------------------------------------------- transcribe worker ----
 #
 # Whisper runs in a SEPARATE PROCESS, not a thread.
@@ -406,6 +459,12 @@ def _worker_main(args):
     def run(audio):
         return mlx_whisper.transcribe(
             audio, path_or_hf_repo=args.model, language=lang,
+            # temperature=0 does a single greedy pass. The default is a
+            # fallback ladder (0.0, 0.2 ... 1.0) that re-decodes a segment up to
+            # 6x whenever it trips the compression-ratio/logprob heuristics —
+            # repetitive speech can make one utterance take 4x longer. Bounded
+            # latency matters more than the rare recovery for dictation.
+            temperature=0.0,
             condition_on_previous_text=False, verbose=None)
 
     try:                                    # warm up: load/compile the model
@@ -427,8 +486,9 @@ def _worker_main(args):
                 return
             buf += chunk
         try:
-            emit({"text": assemble_transcript(run(np.frombuffer(buf,
-                                                                dtype=np.float32)))})
+            audio = trim_silence(np.frombuffer(buf, dtype=np.float32))
+            emit({"text": assemble_transcript(run(audio)),
+                  "secs": len(audio) / SAMPLE_RATE})
         except Exception as e:
             emit({"error": f"{type(e).__name__}: {e}"})
 
@@ -450,6 +510,8 @@ class Dictation:
         self.jobs = queue.Queue()
         self.overlay = None
         self.level = 0.0
+        self.chunks_sent = 0
+        self.chunk_texts = []
         self.overlay_bin = next(
             (p for p in OVERLAY_CANDIDATES if os.path.isfile(p)), None)
         if self.overlay_bin is None and not args.no_overlay:
@@ -508,15 +570,47 @@ class Dictation:
             raise RuntimeError(msg["error"])
         return msg.get("text", "")
 
+    def _cut_chunk_if_ready(self):
+        """While recording, hand off a completed stretch of speech early.
+
+        Only cuts during a silence, so words are never split across chunks.
+        """
+        with self.frames_lock:
+            if not self.frames:
+                return
+            total = sum(len(f) for f in self.frames)
+            if total < CHUNK_MIN_S * SAMPLE_RATE:
+                return
+            tail = np.concatenate(self.frames[-12:])[:, 0]
+            n = int(CHUNK_QUIET_S * SAMPLE_RATE)
+            if len(tail) < n:
+                return
+            if float(np.sqrt(np.mean(np.square(tail[-n:])))) > CHUNK_GATE:
+                return                      # still talking; wait for a pause
+            audio = np.concatenate(self.frames)[:, 0]
+            self.frames = []
+        self.chunks_sent += 1
+        print(f"· streaming chunk {self.chunks_sent} "
+              f"({len(audio) / SAMPLE_RATE:.1f}s) while you keep talking",
+              flush=True)
+        self.jobs.put((audio, False))
+
     def _watchdog(self):
-        """Auto-stop a runaway recording so it can't grow without bound."""
+        """Cut streaming chunks, and auto-stop a runaway recording."""
         while True:
             time.sleep(0.25)
-            if (self.recording and self.record_start
+            if not self.recording:
+                continue
+            if (self.record_start
                     and time.time() - self.record_start > MAX_RECORD_S):
                 print(f"· hit the {MAX_RECORD_S}s recording limit — "
                       f"stopping and transcribing", flush=True)
                 self.stop_recording()
+                continue
+            try:
+                self._cut_chunk_if_ready()
+            except Exception as e:
+                print(f"· chunking skipped: {e}", flush=True)
 
     def audio_callback(self, indata, _frames, _time, _status):
         if self.recording:
@@ -587,6 +681,8 @@ class Dictation:
             return
         self.recording = True
         self.record_start = time.time()
+        self.chunks_sent = 0
+        self.chunk_texts = []
         self.level = 0.0
         self._start_overlay()
         play(SOUND_START)
@@ -614,31 +710,51 @@ class Dictation:
             print("✗ cancelled", flush=True)
             return
         play(SOUND_STOP)
+        # If chunks were already streamed off, the final job must still run even
+        # when the tail is empty or silent — otherwise that text never pastes.
+        empty = np.zeros(0, dtype=np.float32)
+        pending = self.chunks_sent > 0
         if not frames:
+            if pending:
+                self.jobs.put((empty, True))
             return
         audio = np.concatenate(frames)[:, 0]
         secs, peak = len(audio) / SAMPLE_RATE, float(np.abs(audio).max())
         if len(audio) < MIN_AUDIO_S * SAMPLE_RATE or peak < MIN_AMPLITUDE:
-            print(f"· skipped: {secs:.1f}s, peak amplitude {peak:.5f} "
-                  f"(peak ~0 means Dictate has no Microphone access — enable it "
-                  f"in System Settings > Privacy & Security > Microphone)",
-                  flush=True)
+            if pending:
+                self.jobs.put((empty, True))
+            else:
+                print(f"· skipped: {secs:.1f}s, peak amplitude {peak:.5f} "
+                      f"(peak ~0 means Dictate has no Microphone access — enable "
+                      f"it in System Settings > Privacy & Security > Microphone)",
+                      flush=True)
             return
-        self.jobs.put(audio)
+        self.jobs.put((audio, True))
 
     def worker(self):
         while True:
-            audio = self.jobs.get()
+            audio, final = self.jobs.get()
             t0 = time.time()
             secs = len(audio) / SAMPLE_RATE
-            print(f"· transcribing {secs:.1f}s of audio...", flush=True)
+            if secs > 0:
+                print(f"· transcribing {secs:.1f}s of audio...", flush=True)
             try:
-                raw = self.transcribe(audio)
+                raw = self.transcribe(audio) if secs > 0 else ""
             except Exception as e:
+                if not final:
+                    print(f"! chunk failed: {e}", flush=True)
+                    continue
                 play(SOUND_ERROR)
                 print(f"! transcription failed: {e}", flush=True)
+                self.chunk_texts = []
                 continue
-            text = tidy(raw)
+            if not final:
+                self.chunk_texts.append(raw)      # keep decoding; paste later
+                continue
+            # Final piece: join everything spoken this session, then clean up.
+            pieces = [p for p in (self.chunk_texts + [raw]) if p.strip()]
+            self.chunk_texts = []
+            text = tidy(" ".join(pieces))
             if self.args.polish and text:
                 text = polish(text)
             if not text:
@@ -689,9 +805,11 @@ def main():
     p = argparse.ArgumentParser(description="Global-hotkey dictation for macOS")
     p.add_argument("--key", choices=sorted(HOTKEYS), default="ctrl_opt_d",
                    help="hotkey combo (default: ctrl_opt_d = Control+Option+D)")
-    p.add_argument("--model", default="mlx-community/whisper-large-v3-turbo",
-                   help="Whisper model repo (try mlx-community/whisper-small-mlx "
-                        "for a smaller/faster download)")
+    p.add_argument("--model", default="mlx-community/whisper-small-mlx",
+                   help="Whisper model repo. Default: whisper-small-mlx (~11x "
+                        "realtime, same WER as turbo in local tests). Use "
+                        "mlx-community/whisper-large-v3-turbo for best accuracy "
+                        "on hard audio, or whisper-base-mlx for max speed")
     p.add_argument("--language", default="en",
                    help='language code, or "auto" to detect (default: en)')
     p.add_argument("--polish", action="store_true",
