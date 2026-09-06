@@ -133,6 +133,14 @@ Known trade-offs:
 
 ## Troubleshooting
 
+**It seems frozen after a long recording.** It isn't — it's transcribing, which
+takes roughly half the audio's duration (a 60s dictation ≈ 30s to transcribe).
+`tail -f /tmp/dictate.log` shows `· transcribing 53.7s of audio...` while it
+works. **Don't force-quit** — you'd kill the app and lose the hotkey. Whisper
+runs in a separate process precisely so the hotkey stays responsive while it
+decodes; you can start another recording immediately. Recordings auto-stop at
+`MAX_RECORD_S` (5 min) so audio can't grow unbounded.
+
 **Nothing happens when I press the hotkey.** Check it's actually running:
 `pgrep -f dictate.py`. If there's no PID it exited; if there is one, the log may
 just be missing (macOS periodically clears `/tmp`) — that looks identical to a

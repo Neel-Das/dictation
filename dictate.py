@@ -22,8 +22,10 @@ pipes the text through the `claude` CLI for smarter self-correction handling.
 import argparse
 import ctypes
 import ctypes.util
+import json
 import os
 import queue
+import struct
 import re
 import shutil
 import subprocess
@@ -41,6 +43,7 @@ TAP_THRESHOLD_S = 0.4     # press shorter than this = hands-free toggle
 MIN_AUDIO_S = 0.3         # ignore accidental taps
 MIN_AMPLITUDE = 1e-3      # ignore silence
 SENTENCE_GAP_S = 0.65     # a speech pause longer than this implies a new sentence
+MAX_RECORD_S = 300        # auto-stop runaway recordings (5 min) and transcribe
 
 # The waveform overlay binary, built by install.sh. Runs as a separate process
 # (see app/overlay.swift for why); absence is non-fatal — dictation still works.
@@ -375,6 +378,61 @@ def install_hotkey(keycode, modifiers, on_press, on_release):
     return handler
 
 
+# ----------------------------------------------------- transcribe worker ----
+#
+# Whisper runs in a SEPARATE PROCESS, not a thread.
+#
+# In-process, the decode held the GIL for its whole duration, starving the main
+# thread that pumps the Carbon event loop. During a long transcription macOS
+# marked the app "not responding" and the hotkey stopped working — which looks
+# exactly like a hang, and tempts you to force-quit the whole app.
+#
+# A subprocess keeps the parent responsive no matter how long a decode takes,
+# and lets a wedged transcription be killed and respawned on its own.
+#
+# Wire protocol (parent -> worker): uint32 big-endian sample count, then that
+# many float32 little-endian samples. (worker -> parent): one JSON line.
+
+def _worker_main(args):
+    """--worker mode: transcribe audio frames arriving on stdin."""
+    import mlx_whisper
+    inp, outp = sys.stdin.buffer, sys.stdout
+    lang = None if args.language == "auto" else args.language
+
+    def emit(obj):
+        outp.write(json.dumps(obj) + "\n")
+        outp.flush()
+
+    def run(audio):
+        return mlx_whisper.transcribe(
+            audio, path_or_hf_repo=args.model, language=lang,
+            condition_on_previous_text=False, verbose=None)
+
+    try:                                    # warm up: load/compile the model
+        run(np.zeros(SAMPLE_RATE // 2, dtype=np.float32))
+    except Exception as e:
+        emit({"fatal": f"{type(e).__name__}: {e}"})
+        return
+    emit({"ready": True})
+
+    while True:
+        head = inp.read(4)
+        if not head or len(head) < 4:
+            return                          # parent closed the pipe -> exit
+        want = struct.unpack(">I", head)[0] * 4
+        buf = b""
+        while len(buf) < want:
+            chunk = inp.read(want - len(buf))
+            if not chunk:
+                return
+            buf += chunk
+        try:
+            emit({"text": assemble_transcript(run(np.frombuffer(buf,
+                                                                dtype=np.float32)))})
+        except Exception as e:
+            emit({"error": f"{type(e).__name__}: {e}"})
+
+
 # ------------------------------------------------------------------ app ----
 
 
@@ -400,13 +458,14 @@ class Dictation:
 
         print(f"Loading model {args.model} (first run downloads it)...",
               flush=True)
-        import mlx_whisper
-        self.mlx_whisper = mlx_whisper
-        # Warm-up so the first real transcription is fast.
-        self.transcribe(np.zeros(SAMPLE_RATE // 2, dtype=np.float32))
+        self.tproc = None
+        self.tproc_lock = threading.Lock()
+        self.record_start = None
+        self._spawn_worker()
         print("Model ready.", flush=True)
 
         threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self._watchdog, daemon=True).start()
 
         # The mic stream is opened per-recording (see start_recording): it
         # surfaces the Microphone prompt at tap time and recovers cleanly from
@@ -418,14 +477,46 @@ class Dictation:
         except Exception as e:
             print(f"! no input device found: {e}", flush=True)
 
+    def _spawn_worker(self):
+        """Start the transcriber subprocess and wait for it to load the model."""
+        self.tproc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--worker",
+             "--model", self.args.model, "--language", self.args.language],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )                       # stderr inherited, so its logs land in our log
+        line = self.tproc.stdout.readline()
+        msg = json.loads(line) if line else {}
+        if msg.get("fatal"):
+            raise RuntimeError(f"transcriber failed to start: {msg['fatal']}")
+
     def transcribe(self, audio):
-        return self.mlx_whisper.transcribe(
-            audio,
-            path_or_hf_repo=self.args.model,
-            language=None if self.args.language == "auto" else self.args.language,
-            condition_on_previous_text=False,
-            verbose=None,
-        )
+        """Send audio to the worker process and wait for the transcript."""
+        audio = np.ascontiguousarray(audio, dtype=np.float32)
+        with self.tproc_lock:
+            if self.tproc is None or self.tproc.poll() is not None:
+                print("· transcriber died — restarting it", flush=True)
+                self._spawn_worker()
+            p = self.tproc
+            p.stdin.write(struct.pack(">I", len(audio)))
+            p.stdin.write(audio.tobytes())
+            p.stdin.flush()
+            line = p.stdout.readline()      # blocks this worker thread only
+        if not line:
+            raise RuntimeError("transcriber exited mid-request")
+        msg = json.loads(line)
+        if msg.get("error"):
+            raise RuntimeError(msg["error"])
+        return msg.get("text", "")
+
+    def _watchdog(self):
+        """Auto-stop a runaway recording so it can't grow without bound."""
+        while True:
+            time.sleep(0.25)
+            if (self.recording and self.record_start
+                    and time.time() - self.record_start > MAX_RECORD_S):
+                print(f"· hit the {MAX_RECORD_S}s recording limit — "
+                      f"stopping and transcribing", flush=True)
+                self.stop_recording()
 
     def audio_callback(self, indata, _frames, _time, _status):
         if self.recording:
@@ -495,6 +586,7 @@ class Dictation:
                   f"Microphone", flush=True)
             return
         self.recording = True
+        self.record_start = time.time()
         self.level = 0.0
         self._start_overlay()
         play(SOUND_START)
@@ -511,6 +603,7 @@ class Dictation:
 
     def stop_recording(self, cancel=False):
         self.recording = False
+        self.record_start = None
         self.handsfree = False
         self._stop_overlay()
         self._close_stream()
@@ -537,19 +630,20 @@ class Dictation:
         while True:
             audio = self.jobs.get()
             t0 = time.time()
+            secs = len(audio) / SAMPLE_RATE
+            print(f"· transcribing {secs:.1f}s of audio...", flush=True)
             try:
-                result = self.transcribe(audio)
+                raw = self.transcribe(audio)
             except Exception as e:
                 play(SOUND_ERROR)
                 print(f"! transcription failed: {e}", flush=True)
                 continue
-            text = tidy(assemble_transcript(result))
+            text = tidy(raw)
             if self.args.polish and text:
                 text = polish(text)
             if not text:
                 print("· nothing recognized", flush=True)
                 continue
-            secs = len(audio) / SAMPLE_RATE
             print(f"→ ({secs:.1f}s audio, {time.time() - t0:.1f}s) {text}",
                   flush=True)
             insert_text(text, restore_clipboard=not self.args.no_restore)
@@ -608,11 +702,17 @@ def main():
     p.add_argument("--no-restore", action="store_true",
                    help="leave dictated text on the clipboard instead of "
                         "restoring the previous clipboard")
+    p.add_argument("--worker", action="store_true",
+                   help=argparse.SUPPRESS)   # internal: transcriber subprocess
     p.add_argument("--check", action="store_true",
                    help="register the hotkey and exit (setup smoke test)")
     p.add_argument("--transcribe-file", metavar="WAV",
                    help="transcribe a 16 kHz mono WAV file and exit (testing)")
     args = p.parse_args()
+
+    if args.worker:
+        _worker_main(args)
+        return
 
     if args.polish and not shutil.which("claude"):
         sys.exit("--polish needs the `claude` CLI on PATH")
