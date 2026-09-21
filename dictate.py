@@ -186,7 +186,7 @@ UNIGRAM_RE = re.compile(r"\b(\w+(?:'\w+)?)(?:[ ,]+\1\b)+", re.IGNORECASE)
 # a marker only counts when it starts a clause — i.e. it sits at the start of
 # the utterance or right after sentence/clause punctuation (with an optional
 # "oh"/"ok"/"um" lead-in). Ambiguous token-level swaps ("Tuesday, no wait,
-# Wednesday" -> "Wednesday") are left for the --polish LLM pass to resolve.
+# Wednesday" -> "Wednesday") are resolved under --polish; see _resolve_swaps.
 
 # Lead-in: start of string, or just after . ! ? , — plus optional "oh/ok/um".
 _LEAD = r"(?:(?<=[.!?,])|^)\s*(?:(?:oh|ok|okay|um|uh|well)[, ]+)?"
@@ -214,12 +214,98 @@ def _prev_boundary(pre):
     return b + 1 if b >= 0 else 0
 
 
-def apply_retractions(text):
-    """Drop portions the speaker verbally took back."""
+# --- swap resolution (--polish) --------------------------------------------
+#
+# "Send it Tuesday, no wait, Wednesday": the regex below can see THAT a
+# correction happened but not HOW MUCH was retracted, so it drops the whole
+# clause and outputs "Wednesday". Resolving it needs judgment, but it's a
+# multiple-choice judgment — so under --polish we build the candidate readings
+# in Python and let a decision model pick one. The model never writes text.
+#
+# The retracted span is the clause before the marker — or, when the marker
+# starts a sentence, the previous sentence. That second case matters because
+# the pause before "no wait" usually makes Whisper (and assemble_transcript)
+# end the sentence there: real speech arrives as "Send the invoice on Tuesday.
+# No wait, Wednesday." Whether the correction replaces one word or the whole
+# sentence ("...at 3. Scratch that, it's at 4.") is exactly the judgment call,
+# and dropping the whole clause is always one of the offered readings.
+
+SWAP_MAX_WORDS = 4       # candidate readings drop 1..N trailing words
+SWAP_MAX_CALLS = 3       # bound the latency on pathological input
+
+
+def _swap_candidates(clause, after):
+    """Candidate readings of '<clause> <marker> <after>', keyed for the model.
+
+    'Send it Tuesday,' + 'Wednesday.' ->
+        drop_1: 'Send it Wednesday.'   drop_2: 'Send Wednesday.'
+        drop_clause: 'Wednesday.'
+    """
+    words = clause.strip().rstrip(",;:.!?").split()
+    after = after.lstrip(" ,;:")
+    out, seen = {}, set()
+    for k in range(1, min(SWAP_MAX_WORDS, len(words)) + 1):
+        key = "drop_clause" if k == len(words) else f"drop_{k}"
+        cand = " ".join(words[:-k] + [after]).strip()
+        if cand and cand not in seen:
+            out[key] = cand
+            seen.add(cand)
+    if len(words) > SWAP_MAX_WORDS and after not in seen:
+        out["drop_clause"] = after
+    return out
+
+
+def _retracted_span(t, m):
+    """Start of the text that marker `m` may retract, or None if nothing does.
+
+    The clause before the marker in its own sentence; if the marker starts a
+    sentence, the whole previous sentence.
+    """
+    s = _prev_boundary(t[:m.start()])
+    if re.search(r"\w", t[s:m.start()]):
+        return s
+    if s == 0:
+        return None                           # marker opens the utterance
+    prev = _prev_boundary(t[:s - 1])
+    return prev if re.search(r"\w", t[prev:s]) else None
+
+
+def _resolve_swaps(t, resolve):
+    """Resolve retractions via `resolve`; stop at the first failure.
+
+    `resolve(state, candidates)` returns a candidate key, or None to give up —
+    anything unresolved falls through to the regex steps unchanged.
+    """
+    for _ in range(SWAP_MAX_CALLS):
+        hit = next(((m, s) for rx in (CUT_RE, CANCEL_RE) for m in rx.finditer(t)
+                    if re.search(r"\w", t[m.end():])
+                    and (s := _retracted_span(t, m)) is not None), None)
+        if hit is None:
+            return t                          # no retraction left to decide
+        m, s = hit
+        cands = _swap_candidates(t[s:m.start()], t[m.end():])
+        if len(cands) < 2:
+            return t                          # only one reading; regex is fine
+        state = {"utterance": t[s:].strip(), "marker": m.group(0).strip(" ,.")}
+        key = resolve(state, cands)
+        if key not in cands:
+            return t                          # model unavailable: regex fallback
+        t = (t[:s].rstrip() + " " + cands[key]).strip()
+    return t
+
+
+def apply_retractions(text, resolve=None):
+    """Drop portions the speaker verbally took back.
+
+    With `resolve` (see --polish), ambiguous same-sentence swaps are decided by
+    a model instead of dropping the whole clause.
+    """
     t = text
     # 1) Trailing marker with nothing after it -> drop the aborted sentence.
     while (m := TRAIL_RE.search(t)):
         t = t[:_prev_boundary(t[:m.start()])].rstrip()
+    if resolve is not None:
+        t = _resolve_swaps(t, resolve)
     # 2) "Redo" markers mid-utterance -> keep only what follows the last one.
     cuts = [m for m in CUT_RE.finditer(t) if re.search(r"\w", t[m.end():])]
     if cuts:
@@ -230,9 +316,9 @@ def apply_retractions(text):
     return t.strip()
 
 
-def tidy(text):
+def tidy(text, resolve=None):
     """Regex pass: retractions, fillers, stutter repeats, false-start frags."""
-    t = apply_retractions(text.strip())
+    t = apply_retractions(text.strip(), resolve)
     t = FILLER_RE.sub(" ", t)
     t = FRAGMENT_RE.sub("", t)
     t = BIGRAM_RE.sub(r"\1", t)
@@ -246,8 +332,12 @@ def tidy(text):
     return t
 
 
-def polish(text):
-    """LLM pass via the `claude` CLI. Falls back to the input on any failure."""
+def polish(text, fallback=None):
+    """LLM pass via the `claude` CLI. Returns `fallback` (default: the input)
+    on any failure, so a broken polish never blocks pasting."""
+    fallback = text if fallback is None else fallback
+    if not shutil.which("claude"):
+        return fallback
     try:
         result = subprocess.run(
             ["claude", "-p", "--model", "haiku", POLISH_PROMPT + text],
@@ -258,7 +348,89 @@ def polish(text):
             return cleaned
     except Exception:
         pass
-    return text
+    return fallback
+
+
+# --- Jev decision model (TypeSafe) ------------------------------------------
+#
+# Jev returns a typed decision + probabilities in a single non-autoregressive
+# pass (~70–500 ms) rather than generating text, which is exactly the shape of
+# "which reading did the speaker mean?". API per TypeSafe's docs:
+#   POST https://api.typesafe.ai/v1/systemone, Authorization: Bearer <key>
+# Set TYPESAFE_API_KEY to enable; TYPESAFE_API_BASE overrides the host.
+
+JEV_TIMEOUT_S = 3.0
+JEV_MIN_CONFIDENCE = 0.5     # below this, treat the swap as unresolved
+JEV_INSTRUCTIONS = (
+    "`utterance` is dictated speech in which the speaker corrected themselves "
+    "mid-sentence with the phrase in `marker`. Which option is the sentence "
+    "they actually meant to say?"
+)
+
+
+class JevResolver:
+    """Callable swap resolver for apply_retractions(). Records whether any call
+    failed, so the caller can fall back to the full LLM polish."""
+
+    def __init__(self, api_key, base=None, timeout=JEV_TIMEOUT_S):
+        self.url = (base or os.environ.get("TYPESAFE_API_BASE")
+                    or "https://api.typesafe.ai").rstrip("/") + "/v1/systemone"
+        self.api_key, self.timeout = api_key, timeout
+        self.calls, self.failed = 0, False
+
+    def __call__(self, state, candidates):
+        import urllib.request
+        self.calls += 1
+        body = {"model": "jev-latest", "state": state, "questions": {
+            "reading": {"type": "choice", "instructions": JEV_INSTRUCTIONS,
+                        "criteria": candidates}}}
+        req = urllib.request.Request(
+            self.url, data=json.dumps(body).encode(), method="POST",
+            headers={"Authorization": f"Bearer {self.api_key}",
+                     "Content-Type": "application/json"})
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                answer = json.load(r)["answers"]["reading"]
+            choice = answer.get("choice")
+            conf = float(answer.get("confidence", 1.0))
+            if choice in candidates and conf >= JEV_MIN_CONFIDENCE:
+                print(f"· Jev: {choice!r} ({conf:.2f}) in "
+                      f"{(time.time() - t0) * 1000:.0f}ms", flush=True)
+                return choice
+            print(f"· Jev unsure ({choice!r} at {conf:.2f}); escalating",
+                  flush=True)
+        except Exception as e:
+            print(f"· Jev unavailable ({type(e).__name__}: {e}); escalating",
+                  flush=True)
+        self.failed = True
+        return None
+
+
+def clean_transcript(raw, polish_on):
+    """Full cleanup pipeline. Never raises; always returns something to paste.
+
+    Without --polish: regex only.
+    With --polish and TYPESAFE_API_KEY: regex, with ambiguous swaps decided by
+      Jev. No retraction in the text -> zero model calls. Only if Jev can't
+      decide does it escalate to the claude CLI.
+    With --polish and no key: the claude CLI, as before.
+
+    The claude pass is given the RAW transcript: once tidy() has run, a
+    mis-resolved swap is already destroyed ("Send it Tuesday, no wait,
+    Wednesday" -> "Wednesday") and no rewrite can recover it.
+    """
+    baseline = tidy(raw)
+    if not polish_on:
+        return baseline
+    key = os.environ.get("TYPESAFE_API_KEY")
+    if key:
+        jev = JevResolver(key)
+        resolved = tidy(raw, resolve=jev)
+        if not jev.failed:
+            return resolved
+        baseline = resolved          # Jev failed partway: keep what it did get
+    return polish(raw, fallback=baseline)
 
 
 # ----------------------------------------------------------------- typing ---
@@ -754,9 +926,7 @@ class Dictation:
             # Final piece: join everything spoken this session, then clean up.
             pieces = [p for p in (self.chunk_texts + [raw]) if p.strip()]
             self.chunk_texts = []
-            text = tidy(" ".join(pieces))
-            if self.args.polish and text:
-                text = polish(text)
+            text = clean_transcript(" ".join(pieces), self.args.polish)
             if not text:
                 print("· nothing recognized", flush=True)
                 continue
@@ -813,8 +983,10 @@ def main():
     p.add_argument("--language", default="en",
                    help='language code, or "auto" to detect (default: en)')
     p.add_argument("--polish", action="store_true",
-                   help="extra cleanup pass through the `claude` CLI "
-                        "(handles token-level self-corrections; adds latency)")
+                   help="resolve ambiguous self-corrections ('Tuesday, no wait, "
+                        "Wednesday'). Uses the Jev decision model if "
+                        "TYPESAFE_API_KEY is set (fast; only called when a "
+                        "correction is detected), else the `claude` CLI")
     p.add_argument("--no-overlay", action="store_true",
                    help="don't show the waveform overlay while recording")
     p.add_argument("--no-restore", action="store_true",
@@ -832,8 +1004,10 @@ def main():
         _worker_main(args)
         return
 
-    if args.polish and not shutil.which("claude"):
-        sys.exit("--polish needs the `claude` CLI on PATH")
+    if (args.polish and not shutil.which("claude")
+            and not os.environ.get("TYPESAFE_API_KEY")):
+        sys.exit("--polish needs TYPESAFE_API_KEY (Jev) or the `claude` CLI "
+                 "on PATH")
 
     if args.check:
         install_hotkey(*HOTKEYS[args.key], lambda: None, lambda: None)
@@ -853,9 +1027,7 @@ def main():
             language=None if args.language == "auto" else args.language,
             condition_on_previous_text=False, verbose=None)
         raw = assemble_transcript(result)
-        text = tidy(raw)
-        if args.polish:
-            text = polish(text)
+        text = clean_transcript(raw, args.polish)
         print(f"raw:   {raw}\nclean: {text}")
         return
 

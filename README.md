@@ -97,7 +97,7 @@ either.
 | `--key ctrl_opt_space\|cmd_shift_d\|f6\|f7` | different hotkey combo (default `ctrl_opt_d`) |
 | `--model REPO` | Whisper model; default `whisper-large-v3-turbo`. Try `mlx-community/whisper-small-mlx` for faster/smaller |
 | `--language auto` | auto-detect language (default: `en`) |
-| `--polish` | extra cleanup pass through the `claude` CLI — resolves token-level self-corrections like "Tuesday, no wait, Wednesday" → "Wednesday" (adds latency; needs the `claude` CLI authenticated) |
+| `--polish` | resolves ambiguous self-corrections: "Send it Tuesday, no wait, Wednesday" → "Send it Wednesday" (without it: "Wednesday"). Uses the Jev decision model if `TYPESAFE_API_KEY` is set, else the `claude` CLI. See [How cleanup works](#how-cleanup-works) |
 | `--no-restore` | leave dictated text on the clipboard instead of restoring the previous clipboard |
 | `--check` | register the hotkey and exit (setup smoke test) |
 | `--transcribe-file f.wav` | transcribe a 16 kHz mono WAV and exit (testing) |
@@ -155,12 +155,33 @@ Whisper drops most disfluencies itself. On top of that, `tidy()` runs:
 4. **False starts** — deletes "wha- what" fragments.
 5. Punctuation/capitalization tidy-up.
 
-`--polish` adds an LLM pass for token-level swaps the regex can't resolve.
+### `--polish`: resolving ambiguous corrections
+
+The regex can see *that* you corrected yourself but not *how much* you took
+back. "Send it Tuesday, no wait, Wednesday" could retract one word or the whole
+clause, so without `--polish` it drops the whole clause and outputs
+"Wednesday". The same goes when the pause before "no wait" makes Whisper end the
+sentence there ("…on Tuesday. No wait, Wednesday.").
+
+`--polish` resolves it one of two ways:
+
+- **Jev** (if `TYPESAFE_API_KEY` is set) — TypeSafe's decision model. Python
+  builds the candidate readings ("Send it Wednesday" / "Send Wednesday" /
+  "Wednesday") and Jev only *picks one* in a single ~70–500ms pass. It never
+  writes text. It's called **only when a correction is actually detected**, so
+  a dictation with no retraction makes zero network calls. If Jev errors, times
+  out, or is below 0.5 confidence, it escalates to the claude CLI.
+- **`claude` CLI** otherwise — a full rewrite with Haiku. Costs ~3–4s on every
+  dictation, mostly CLI startup, whether or not there was anything to fix.
+
+Either way it's a cloud call, which trades away the local-only default; without
+`--polish`, nothing leaves your machine. Get a key at
+[console.typesafe.ai](https://console.typesafe.ai) and set `TYPESAFE_API_KEY`.
 
 Known trade-offs:
-- Intentional doubled words ("had had") get collapsed; `--polish` keeps them.
-- Ambiguous swaps like "Tuesday, no wait, Wednesday" become just "Wednesday"
-  without `--polish` (the regex can't know it replaces only "Tuesday").
+- Intentional doubled words ("had had") get collapsed. Only the claude path
+  keeps them; Jev resolves corrections and leaves the rest to the regex.
+- Without `--polish`, ambiguous swaps drop the whole clause (see above).
 - The mic stream stays warm while the app runs (orange indicator stays on) so
   recording starts instantly; audio is only kept while the hotkey is engaged.
 
