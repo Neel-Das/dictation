@@ -20,6 +20,7 @@ pipes the text through the `claude` CLI for smarter self-correction handling.
 """
 
 import argparse
+import collections
 import ctypes
 import ctypes.util
 import json
@@ -39,7 +40,7 @@ import numpy as np
 import sounddevice as sd
 
 SAMPLE_RATE = 16000
-TAP_THRESHOLD_S = 0.4     # press shorter than this = hands-free toggle
+TAP_THRESHOLD_S = 0.25    # press shorter than this = hands-free toggle
 MIN_AUDIO_S = 0.3         # ignore accidental taps
 MIN_AMPLITUDE = 1e-3      # ignore silence
 SENTENCE_GAP_S = 0.65     # a speech pause longer than this implies a new sentence
@@ -51,7 +52,16 @@ MAX_RECORD_S = 300        # auto-stop runaway recordings (5 min) and transcribe
 # talked. Chunks are cut only during a silence, so no word is ever split.
 CHUNK_MIN_S = 12.0        # don't cut a chunk shorter than this
 CHUNK_QUIET_S = 0.45      # trailing silence needed before cutting
-CHUNK_GATE = 4e-3         # RMS below this counts as silence
+
+# "Silence" is measured against the room, not a fixed number. A constant gate
+# fails in a noisy room: the level never drops below it, so chunks never get
+# cut and a recording never notices you stopped talking. The floor below is the
+# quietest the room has recently been, and anything near it counts as quiet.
+NOISE_FLOOR_PCT = 20      # percentile of recent levels taken as the floor
+NOISE_FLOOR_MULT = 2.5    # quiet = below floor * this
+NOISE_GATE_MIN = 1.5e-3   # absolute floor, for a genuinely silent mic
+NOISE_CALIBRATE_S = 0.4   # room is sampled for this long after the hotkey
+SILENCE_STOP_S = 8.0      # stop after this much quiet (0 disables)
 
 # The waveform overlay binary, built by install.sh. Runs as a separate process
 # (see app/overlay.swift for why); absence is non-fatal — dictation still works.
@@ -684,6 +694,9 @@ class Dictation:
         self.level = 0.0
         self.chunks_sent = 0
         self.chunk_texts = []
+        self.last_voice = None
+        self.noise_baseline = None
+        self.rms_hist = collections.deque(maxlen=400)   # ~10 s of levels
         self.overlay_bin = next(
             (p for p in OVERLAY_CANDIDATES if os.path.isfile(p)), None)
         if self.overlay_bin is None and not args.no_overlay:
@@ -753,11 +766,20 @@ class Dictation:
             total = sum(len(f) for f in self.frames)
             if total < CHUNK_MIN_S * SAMPLE_RATE:
                 return
-            tail = np.concatenate(self.frames[-12:])[:, 0]
+            # Take enough trailing frames to actually cover CHUNK_QUIET_S. A
+            # fixed frame count silently never reaches it: the device picks the
+            # block size, and a few hundred samples each is common.
             n = int(CHUNK_QUIET_S * SAMPLE_RATE)
-            if len(tail) < n:
+            tail_frames, got = [], 0
+            for f in reversed(self.frames):
+                tail_frames.append(f)
+                got += len(f)
+                if got >= n:
+                    break
+            if got < n:
                 return
-            if float(np.sqrt(np.mean(np.square(tail[-n:])))) > CHUNK_GATE:
+            tail = np.concatenate(tail_frames[::-1])[:, 0]
+            if float(np.sqrt(np.mean(np.square(tail[-n:])))) > self.quiet_gate():
                 return                      # still talking; wait for a pause
             audio = np.concatenate(self.frames)[:, 0]
             self.frames = []
@@ -768,13 +790,22 @@ class Dictation:
         self.jobs.put((audio, False))
 
     def _watchdog(self):
-        """Cut streaming chunks, and auto-stop a runaway recording."""
+        """Cut streaming chunks, and stop recordings that have run away."""
         while True:
             time.sleep(0.25)
             if not self.recording:
                 continue
-            if (self.record_start
-                    and time.time() - self.record_start > MAX_RECORD_S):
+            now = time.time()
+            # Stop once you've clearly stopped talking. Without this, a missed
+            # second tap leaves it recording until MAX_RECORD_S, which is long
+            # enough that it just looks broken.
+            quiet_for = now - (self.last_voice or self.record_start or now)
+            if self.args.silence_stop and quiet_for > self.args.silence_stop:
+                print(f"· {quiet_for:.0f}s of silence — stopping and "
+                      f"transcribing", flush=True)
+                self.stop_recording()
+                continue
+            if self.record_start and now - self.record_start > MAX_RECORD_S:
                 print(f"· hit the {MAX_RECORD_S}s recording limit — "
                       f"stopping and transcribing", flush=True)
                 self.stop_recording()
@@ -792,6 +823,37 @@ class Dictation:
             # feeder thread picks this up and writes it to the overlay.
             rms = float(np.sqrt(np.mean(np.square(indata))))
             self.level = min(1.0, (rms ** 0.5) * 2.2)   # perceptual-ish curve
+            self.rms_hist.append(rms)
+            if (self.noise_baseline is None and self.record_start
+                    and time.time() - self.record_start > NOISE_CALIBRATE_S
+                    and len(self.rms_hist) >= 4):
+                self.noise_baseline = float(np.median(
+                    np.fromiter(self.rms_hist, dtype=np.float32)))
+            if rms > self.quiet_gate():
+                self.last_voice = time.time()
+
+    def quiet_gate(self):
+        """Level below which the room counts as quiet, relative to its own
+        noise floor — a fixed threshold never trips in a noisy room.
+
+        Capped below the current speech level: after a long unbroken sentence
+        the history is *all* speech, which drags the floor up, and an uncapped
+        gate would rise above your voice and cut you off mid-sentence.
+        """
+        if len(self.rms_hist) < 8:
+            return NOISE_GATE_MIN
+        hist = np.fromiter(self.rms_hist, dtype=np.float32)
+        # Baseline: the room in the first moments after the hotkey, before you
+        # start talking. This is the only absolute reference available — from
+        # levels alone, steady quiet noise and steady quiet speech look alike.
+        floor = float(np.percentile(hist, NOISE_FLOOR_PCT))
+        if self.noise_baseline is not None:
+            floor = min(floor, self.noise_baseline)
+        gate = floor * NOISE_FLOOR_MULT
+        loud = float(np.percentile(hist, 90))
+        if loud > floor * 1.5:          # speech is present: stay under it
+            gate = min(gate, loud * 0.3)
+        return max(NOISE_GATE_MIN, gate)
 
     # -- waveform overlay --
 
@@ -799,9 +861,12 @@ class Dictation:
         if self.args.no_overlay or self.overlay_bin is None:
             return
         try:
+            # stderr is inherited, NOT discarded: when the overlay dies it is
+            # the only sign you are still recording, so a silent death is the
+            # worst case. Its crash output belongs in the log.
             self.overlay = subprocess.Popen(
                 [self.overlay_bin], stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
             )
         except Exception as e:
             self.overlay = None
@@ -810,15 +875,45 @@ class Dictation:
         threading.Thread(target=self._feed_overlay, daemon=True).start()
 
     def _feed_overlay(self):
-        """Stream the mic level to the overlay at ~60 fps until recording ends."""
-        proc = self.overlay
-        try:
-            while proc is not None and proc.poll() is None and self.recording:
-                proc.stdin.write(f"{self.level:.3f}\n".encode())
-                proc.stdin.flush()
-                time.sleep(1 / 60)
-        except (BrokenPipeError, ValueError, OSError):
-            pass          # overlay went away; harmless
+        """Stream the mic level to the overlay at ~60 fps until recording ends.
+
+        Restarts the overlay if it dies mid-recording, and says so — the
+        overlay is the only on-screen cue that recording is still running.
+        """
+        restarts = 0
+        while self.recording:
+            proc = self.overlay
+            if proc is None:
+                return
+            try:
+                while proc.poll() is None and self.recording:
+                    proc.stdin.write(f"{self.level:.3f}\n".encode())
+                    proc.stdin.flush()
+                    time.sleep(1 / 60)
+            except (BrokenPipeError, ValueError, OSError):
+                pass                       # fall through to the death check
+            if not self.recording or self.overlay is not proc:
+                return                     # normal stop, or already replaced
+            rc = proc.poll()
+            if rc is None:
+                return
+            if restarts >= 2:
+                print(f"· overlay died (exit {rc}) and will not be restarted "
+                      f"again; recording is STILL RUNNING — tap the hotkey to "
+                      f"stop", flush=True)
+                self.overlay = None
+                return
+            restarts += 1
+            print(f"· overlay died (exit {rc}); restarting it ({restarts}/2)",
+                  flush=True)
+            try:
+                self.overlay = subprocess.Popen(
+                    [self.overlay_bin], stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL)
+            except Exception as e:
+                print(f"· overlay restart failed: {e}", flush=True)
+                self.overlay = None
+                return
 
     def _stop_overlay(self):
         proc, self.overlay = self.overlay, None
@@ -853,6 +948,9 @@ class Dictation:
             return
         self.recording = True
         self.record_start = time.time()
+        self.last_voice = None          # set by audio_callback on real speech
+        self.noise_baseline = None      # re-sampled at the start of each recording
+        self.rms_hist.clear()           # the room may have changed since last time
         self.chunks_sent = 0
         self.chunk_texts = []
         self.level = 0.0
@@ -987,6 +1085,10 @@ def main():
                         "Wednesday'). Uses the Jev decision model if "
                         "TYPESAFE_API_KEY is set (fast; only called when a "
                         "correction is detected), else the `claude` CLI")
+    p.add_argument("--silence-stop", type=float, default=SILENCE_STOP_S,
+                   metavar="SECONDS",
+                   help=f"stop recording after this much silence "
+                        f"(default: {SILENCE_STOP_S:g}; 0 disables)")
     p.add_argument("--no-overlay", action="store_true",
                    help="don't show the waveform overlay while recording")
     p.add_argument("--no-restore", action="store_true",
