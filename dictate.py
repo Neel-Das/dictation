@@ -59,8 +59,13 @@ CHUNK_QUIET_S = 0.45      # trailing silence needed before cutting
 # quietest the room has recently been, and anything near it counts as quiet.
 NOISE_FLOOR_PCT = 20      # percentile of recent levels taken as the floor
 NOISE_FLOOR_MULT = 2.5    # quiet = below floor * this
+# How far above the floor the loud percentile must sit before we believe speech
+# is in the history. Steady room noise still varies ~1.5x between its own
+# percentiles, so a low value here mistakes noise for speech, caps the gate
+# below the noise, and nothing is ever "quiet". Real speech is 10x+ the floor.
+NOISE_SPEECH_RATIO = 3.0
 NOISE_GATE_MIN = 1.5e-3   # absolute floor, for a genuinely silent mic
-NOISE_CALIBRATE_S = 0.4   # room is sampled for this long after the hotkey
+NOISE_CALIBRATE_BLOCKS = 12   # audio blocks sampled to gauge the room
 SILENCE_STOP_S = 8.0      # stop after this much quiet (0 disables)
 
 # The waveform overlay binary, built by install.sh. Runs as a separate process
@@ -696,6 +701,7 @@ class Dictation:
         self.chunk_texts = []
         self.last_voice = None
         self.noise_baseline = None
+        self.calib = []
         self.rms_hist = collections.deque(maxlen=400)   # ~10 s of levels
         self.overlay_bin = next(
             (p for p in OVERLAY_CANDIDATES if os.path.isfile(p)), None)
@@ -824,11 +830,14 @@ class Dictation:
             rms = float(np.sqrt(np.mean(np.square(indata))))
             self.level = min(1.0, (rms ** 0.5) * 2.2)   # perceptual-ish curve
             self.rms_hist.append(rms)
-            if (self.noise_baseline is None and self.record_start
-                    and time.time() - self.record_start > NOISE_CALIBRATE_S
-                    and len(self.rms_hist) >= 4):
-                self.noise_baseline = float(np.median(
-                    np.fromiter(self.rms_hist, dtype=np.float32)))
+            # Baseline from the first blocks of the recording, counted rather
+            # than timed so it is always sampled, and taken as the MINIMUM so
+            # that starting to talk immediately can't poison it. Anything that
+            # raises this floor would push the gate above your own voice.
+            if len(self.calib) < NOISE_CALIBRATE_BLOCKS:
+                self.calib.append(rms)
+                if len(self.calib) == NOISE_CALIBRATE_BLOCKS:
+                    self.noise_baseline = float(min(self.calib))
             if rms > self.quiet_gate():
                 self.last_voice = time.time()
 
@@ -851,14 +860,17 @@ class Dictation:
             floor = min(floor, self.noise_baseline)
         gate = floor * NOISE_FLOOR_MULT
         loud = float(np.percentile(hist, 90))
-        if loud > floor * 1.5:          # speech is present: stay under it
+        if loud > floor * NOISE_SPEECH_RATIO:   # speech present: stay under it
             gate = min(gate, loud * 0.3)
         return max(NOISE_GATE_MIN, gate)
 
     # -- waveform overlay --
 
     def _start_overlay(self):
-        if self.args.no_overlay or self.overlay_bin is None:
+        if self.args.no_overlay:
+            return
+        if self.overlay_bin is None:
+            print("· no overlay binary; run ./install.sh", flush=True)
             return
         try:
             # stderr is inherited, NOT discarded: when the overlay dies it is
@@ -872,6 +884,7 @@ class Dictation:
             self.overlay = None
             print(f"· overlay failed to start: {e}", flush=True)
             return
+        print(f"· overlay started (pid {self.overlay.pid})", flush=True)
         threading.Thread(target=self._feed_overlay, daemon=True).start()
 
     def _feed_overlay(self):
@@ -950,6 +963,7 @@ class Dictation:
         self.record_start = time.time()
         self.last_voice = None          # set by audio_callback on real speech
         self.noise_baseline = None      # re-sampled at the start of each recording
+        self.calib = []
         self.rms_hist.clear()           # the room may have changed since last time
         self.chunks_sent = 0
         self.chunk_texts = []
