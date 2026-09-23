@@ -939,10 +939,17 @@ class Dictation:
             proc.stdin.close()        # EOF makes the overlay exit on its own
         except Exception:
             pass
-        try:
-            proc.wait(timeout=1)
-        except Exception:
-            proc.kill()
+
+        def reap():                   # off-thread: never stall the next tap
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        threading.Thread(target=reap, daemon=True).start()
 
     # -- recording state --
 
@@ -997,12 +1004,9 @@ class Dictation:
                 except Exception:
                     pass
 
-        t = threading.Thread(target=shut, daemon=True)
-        t.start()
-        t.join(timeout=3)
-        if t.is_alive():
-            print("· mic stream is slow to close (CoreAudio); carrying on "
-                  "— the orange mic dot may linger", flush=True)
+        # Fire and forget: waiting here would stall the control thread, and
+        # the taps queued behind it (start/stop) would appear dead.
+        threading.Thread(target=shut, daemon=True).start()
 
     def stop_recording(self, cancel=False):
         self.recording = False
@@ -1140,8 +1144,18 @@ class Dictation:
         self._ka = install_keepalive_timer()   # keep the run loop from exiting
         print(f"Ready. Tap [{self.args.key}] to toggle, hold to push-to-talk.",
               flush=True)
-        _Carbon.RunApplicationEventLoop()   # blocks forever on the main thread
-        print("! event loop exited unexpectedly", flush=True)
+        # RunApplicationEventLoop normally blocks forever, but it returns if
+        # anything quits the app — including a user (or a "force quit frozen
+        # apps" tool) acting on a stall. That used to end the process and take
+        # the hotkey with it, so re-enter the loop instead of dying. Bounded,
+        # so a loop that returns instantly can't spin.
+        for attempt in range(1, 6):
+            _Carbon.RunApplicationEventLoop()
+            print(f"! event loop exited; restarting it ({attempt}/5) — "
+                  f"dictation stays available", flush=True)
+            time.sleep(0.5)
+        print("! event loop kept exiting; giving up. Restart with: "
+              "launchctl kickstart -k gui/$(id -u)/com.user.dictate", flush=True)
 
 
 def main():
