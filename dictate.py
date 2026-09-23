@@ -702,6 +702,8 @@ class Dictation:
         self.last_voice = None
         self.noise_baseline = None
         self.calib = []
+        self.want_recording = False      # intent, set on the hotkey thread
+        self.ctrl = queue.Queue()        # start/stop work, off that thread
         self.rms_hist = collections.deque(maxlen=400)   # ~10 s of levels
         self.overlay_bin = next(
             (p for p in OVERLAY_CANDIDATES if os.path.isfile(p)), None)
@@ -719,6 +721,7 @@ class Dictation:
 
         threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
+        threading.Thread(target=self._control_loop, daemon=True).start()
 
         # The mic stream is opened per-recording (see start_recording): it
         # surfaces the Microphone prompt at tap time and recovers cleanly from
@@ -809,12 +812,12 @@ class Dictation:
             if self.args.silence_stop and quiet_for > self.args.silence_stop:
                 print(f"· {quiet_for:.0f}s of silence — stopping and "
                       f"transcribing", flush=True)
-                self.stop_recording()
+                self._request("stop")
                 continue
             if self.record_start and now - self.record_start > MAX_RECORD_S:
                 print(f"· hit the {MAX_RECORD_S}s recording limit — "
                       f"stopping and transcribing", flush=True)
-                self.stop_recording()
+                self._request("stop")
                 continue
             try:
                 self._cut_chunk_if_ready()
@@ -955,6 +958,7 @@ class Dictation:
         except Exception as e:
             self.stream = None
             play(SOUND_ERROR)
+            self.want_recording = False
             print(f"! mic open failed ({e}); if macOS didn't just ask, enable "
                   f"Dictate under System Settings > Privacy & Security > "
                   f"Microphone", flush=True)
@@ -973,22 +977,48 @@ class Dictation:
         print("● recording...", flush=True)
 
     def _close_stream(self):
-        if self.stream is not None:
-            try:
-                self.stream.stop()
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
+        """Shut the mic down without ever blocking the caller.
+
+        PortAudio's stop()/close() can wedge inside CoreAudio. When that
+        happened on the hotkey thread it froze the whole app: the event loop
+        died, the hotkey stopped responding, and macOS marked Python
+        unresponsive. abort() discards buffered audio instead of waiting for
+        it, and the close runs on a throwaway thread so a stuck CoreAudio call
+        can only leak a stream, never hang dictation.
+        """
+        st, self.stream = self.stream, None
+        if st is None:
+            return
+
+        def shut():
+            for step in (st.abort, st.close):
+                try:
+                    step()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=shut, daemon=True)
+        t.start()
+        t.join(timeout=3)
+        if t.is_alive():
+            print("· mic stream is slow to close (CoreAudio); carrying on "
+                  "— the orange mic dot may linger", flush=True)
 
     def stop_recording(self, cancel=False):
         self.recording = False
         self.record_start = None
         self.handsfree = False
-        self._stop_overlay()
-        self._close_stream()
+        # Take the audio and queue it BEFORE touching the mic or the overlay:
+        # shutdown can be slow, and the transcript must not depend on it.
         with self.frames_lock:
             frames, self.frames = self.frames, []
+        try:
+            self._enqueue_final(frames, cancel)
+        finally:
+            self._stop_overlay()
+            self._close_stream()
+
+    def _enqueue_final(self, frames, cancel=False):
         if cancel:
             play(SOUND_ERROR)
             print("✗ cancelled", flush=True)
@@ -1048,29 +1078,60 @@ class Dictation:
 
     # -- hotkey handling (called on the Carbon event-loop thread) --
 
+    # These run on the Carbon event-loop thread, so they must never do real
+    # work: opening and closing the mic can block for seconds inside CoreAudio,
+    # and blocking here freezes the event loop, which kills the hotkey itself.
+    # They record the intent; _control_loop performs it.
+
+    def _request(self, cmd):
+        if cmd == "start":
+            if self.want_recording:
+                return
+            self.want_recording = True
+        else:
+            if not self.want_recording:
+                return
+            self.want_recording = False
+            self.handsfree = False
+        self.ctrl.put(cmd)
+
+    def _control_loop(self):
+        while True:
+            cmd = self.ctrl.get()
+            try:
+                if cmd == "start":
+                    self.start_recording()
+                else:
+                    self.stop_recording()
+            except Exception as e:
+                play(SOUND_ERROR)
+                print(f"! {cmd} failed: {type(e).__name__}: {e}", flush=True)
+                if cmd == "start":
+                    self.want_recording = False
+
     def on_hotkey_press(self):
         if self.key_down:                 # ignore auto-repeat
             return
         self.key_down = True
-        if self.recording and self.handsfree:
-            self.stop_recording()          # tap again to stop hands-free
+        if self.want_recording and self.handsfree:
+            self._request("stop")          # tap again to stop hands-free
             self.ignore_release = True
-        elif not self.recording:
+        elif not self.want_recording:
             self.press_time = time.time()
-            self.start_recording()
+            self._request("start")
 
     def on_hotkey_release(self):
         self.key_down = False
         if self.ignore_release:
             self.ignore_release = False
             return
-        if not self.recording:
+        if not self.want_recording:
             return
         if time.time() - self.press_time < TAP_THRESHOLD_S:
             self.handsfree = True          # quick tap -> keep recording
             print("  (hands-free — tap again to stop)", flush=True)
         else:
-            self.stop_recording()          # hold-to-talk release
+            self._request("stop")          # hold-to-talk release
 
     def run(self):
         # Keep a reference to the callback so it is not garbage-collected.
