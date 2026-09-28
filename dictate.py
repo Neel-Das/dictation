@@ -957,11 +957,7 @@ class Dictation:
         with self.frames_lock:
             self.frames = []
         try:
-            self.stream = sd.InputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                callback=self.audio_callback,
-            )
-            self.stream.start()
+            self.stream = self._open_stream()
         except Exception as e:
             self.stream = None
             play(SOUND_ERROR)
@@ -982,6 +978,32 @@ class Dictation:
         self._start_overlay()
         play(SOUND_START)
         print("● recording...", flush=True)
+
+    def _new_stream(self):
+        s = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                           callback=self.audio_callback)
+        s.start()
+        return s
+
+    def _open_stream(self):
+        """Open the mic, retrying once with a refreshed device list.
+
+        PortAudio snapshots the audio devices when it initializes, and this
+        process runs for days. Plugging in headphones after startup
+        invalidates that snapshot, and from then on every open fails
+        (-9986 / AUHAL -10851) even though a fresh process works fine.
+        """
+        try:
+            return self._new_stream()
+        except Exception as e:
+            print(f"· mic open failed ({e}); refreshing audio devices",
+                  flush=True)
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception as e2:
+                print(f"· device refresh failed: {e2}", flush=True)
+            return self._new_stream()      # raises if it still won't open
 
     def _close_stream(self):
         """Shut the mic down without ever blocking the caller.
